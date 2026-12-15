@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "zephyr/net/net_if.h"
+#include "zephyr/net/net_ip.h"
+#include "zephyr/sys/util.h"
 #include <string.h>
 #include <zephyr/logging/log.h>
 LOG_MODULE_DECLARE(net_coap, CONFIG_COAP_LOG_LEVEL);
@@ -71,12 +74,12 @@ static K_CONDVAR_DEFINE(close_done);
  */
 extern const k_tid_t coap_server_id;
 
-static inline bool coap_service_is_secure(const struct coap_service *service)
+static inline bool coap_service_listener_is_secure(const struct coap_service_listener_data *listener)
 {
 #if defined(CONFIG_NET_SOCKETS_ENABLE_DTLS)
-	return service->sec_tag_list != NULL;
+	return listener->cfg.sec_tag_list != NULL;
 #else
-	ARG_UNUSED(service);
+	ARG_UNUSED(listener);
 	return false;
 #endif
 }
@@ -149,6 +152,7 @@ struct coap_oscore_protect_params {
 };
 
 static int coap_service_send_internal(const struct coap_service *service,
+				      const struct coap_service_listener_data *listener,
 				      const struct coap_packet *cpkt,
 				      const struct net_sockaddr *addr, net_socklen_t addr_len,
 				      const struct coap_transmission_parameters *params,
@@ -327,6 +331,7 @@ static int coap_server_process(int sock_fd)
 	struct net_msghdr msg;
 	struct net_cmsghdr *cmsg;
 	struct coap_service *service = NULL;
+	struct coap_service_listener_data *listener = NULL;
 	struct coap_packet request;
 	struct coap_pending *pending;
 	struct coap_option options[MAX_OPTIONS] = { 0 };
@@ -352,10 +357,16 @@ static int coap_server_process(int sock_fd)
 	 */
 	(void)k_mutex_lock(&lock, K_FOREVER);
 	COAP_SERVICE_FOREACH(svc) {
-		if (svc->data->sock_fd == sock_fd) {
-			service = svc;
-			secure = svc->data->secure;
-			have_pktinfo = !secure && svc->data->pktinfo_supported;
+		COAP_LISTENER_FOREACH(svc, it) {
+			if (it->sock_fd == sock_fd) {
+				service = svc;
+				listener = it;
+				secure = it->secure;
+				have_pktinfo = !secure && it->pktinfo_supported;
+				break;
+			}
+		}
+		if (service != NULL) {
 			break;
 		}
 	}
@@ -529,13 +540,14 @@ static int coap_server_process(int sock_fd)
 
 	(void)k_mutex_lock(&lock, K_FOREVER);
 
-	if (service == NULL) {
+	if (service == NULL || listener == NULL) {
 		ret = -ENOENT;
 		goto unlock;
 	}
 
 	service->data->current_local_addr = local_addr;
 	service->data->current_local_ifindex = local_ifindex;
+	service->data->current_listener = listener;
 
 	type = coap_header_get_type(&request);
 #if defined(CONFIG_COAP_OSCORE)
@@ -865,15 +877,12 @@ static void coap_server_retransmit(void)
 	struct coap_pending *pending;
 	int64_t remaining;
 	int64_t now = k_uptime_get();
+	struct coap_service_listener_data *listener = NULL;
 	int ret;
 
 	(void)k_mutex_lock(&lock, K_FOREVER);
 
 	COAP_SERVICE_FOREACH(service) {
-		if (service->data->sock_fd < 0) {
-			continue;
-		}
-
 		pending = coap_pending_next_to_expire(service->data->pending, MAX_PENDINGS);
 		if (pending == NULL) {
 			/* No work to be done */
@@ -886,13 +895,26 @@ static void coap_server_retransmit(void)
 			continue;
 		}
 
+		ARRAY_FOR_EACH(service->data->pending, i) {
+			if (pending == &service->data->pending[i]) {
+				listener = service->data->pending_listeners[i];
+				break;
+			}
+		}
+		/* Check if the listener has been removed */
+		if (listener == NULL || listener->sock_fd < 0) {
+			coap_server_free(pending->data);
+			coap_pending_clear(pending);
+			continue;
+		}
+
+
 		if (coap_pending_cycle(pending)) {
 			size_t idx = pending - service->data->pending;
-			bool secure = service->data->secure;
 			struct net_sockaddr_storage *local_addr =
-				secure ? NULL : &service->data->pending_local_addr[idx];
+				listener->secure ? NULL : &service->data->pending_local_addr[idx];
 
-			ret = coap_server_sendto(service->data->sock_fd, local_addr,
+			ret = coap_server_sendto(listener->sock_fd, local_addr,
 						 service->data->pending_local_ifindex[idx],
 						 pending->data, pending->len, &pending->addr,
 						 ADDRLEN(&pending->addr));
@@ -922,7 +944,7 @@ static int coap_server_poll_timeout(void)
 	int64_t now = k_uptime_get();
 
 	COAP_SERVICE_FOREACH(svc) {
-		if (svc->data->sock_fd < -1) {
+		if (svc->data->listeners[0].sock_fd < 0) {
 			continue;
 		}
 
@@ -975,98 +997,72 @@ static inline void coap_service_raise_event(const struct coap_service *service, 
 #endif
 }
 
-int coap_service_start(const struct coap_service *service)
+static void coap_service_cleanup_listener(const struct coap_service *service,
+		struct coap_service_listener_data *listener) {
+	/* Remove Observers */
+	ARRAY_FOR_EACH(service->data->observer_listeners, i) {
+		if (listener == service->data->observer_listeners[i]) {
+			struct coap_observer *obs = &service->data->observers[i];
+			COAP_SERVICE_FOREACH_RESOURCE(service, it) {
+				if (coap_remove_observer(it, obs)) {
+					memset(obs, 0, sizeof(*obs));
+				}
+			}
+		}
+	}
+
+	/* Drop Pending Messages */
+	ARRAY_FOR_EACH(service->data->pending_listeners, i) {
+		if (listener == service->data->pending_listeners[i]) {
+			coap_server_free(service->data->pending[i].data);
+			coap_pending_clear(&service->data->pending[i]);
+		}
+	}
+
+	/* TODO: Drop OSCORE Exchange */
+#if defined(CONFIG_COAP_OSCORE)
+	coap_oscore_exchange_remove(service->data->oscore_exchange_cache, addr, addr_len, token, tkl);
+#endif /* defined(CONFIG_COAP_OSCORE) */
+}
+
+static int coap_service_bind_listener(const struct coap_service *service,
+		               struct coap_service_listener_data *listener)
 {
 	int ret;
+	int proto;
 	int pktinfo_ret;
 
-	uint8_t af;
-	net_socklen_t len;
-	struct net_sockaddr_storage addr_storage;
-	union {
-		struct net_sockaddr *addr;
-		struct net_sockaddr_in *addr4;
-		struct net_sockaddr_in6 *addr6;
-	} addr_ptrs = {
-		.addr = (struct net_sockaddr *)&addr_storage,
-	};
-	int proto = NET_IPPROTO_UDP;
-
-	if (!coap_service_in_section(service)) {
-		__ASSERT_NO_MSG(false);
-		return -EINVAL;
-	}
-
 	k_mutex_lock(&lock, K_FOREVER);
+	listener->secure = coap_service_listener_is_secure(listener);
 
-	if (service->data->sock_fd >= 0) {
-		ret = -EALREADY;
-		goto end;
+	proto = listener->cfg.proto;
+	if (proto == 0) {
+		if (listener->secure) {
+			proto = NET_IPPROTO_DTLS_1_2;
+		} else {
+			proto = NET_IPPROTO_UDP;
+		}
 	}
 
-	/* set the default address (in6addr_any / NET_INADDR_ANY are all 0) */
-	addr_storage = (struct net_sockaddr_storage){0};
-	if (IS_ENABLED(CONFIG_NET_IPV6) && service->host != NULL &&
-	    zsock_inet_pton(NET_AF_INET6, service->host, &addr_ptrs.addr6->sin6_addr) == 1) {
-		/* if a literal IPv6 address is provided as the host, use IPv6 */
-		af = NET_AF_INET6;
-		len = sizeof(struct net_sockaddr_in6);
-
-		addr_ptrs.addr6->sin6_family = NET_AF_INET6;
-		addr_ptrs.addr6->sin6_port = net_htons(*service->port);
-	} else if (IS_ENABLED(CONFIG_NET_IPV4) && service->host != NULL &&
-		   zsock_inet_pton(NET_AF_INET, service->host, &addr_ptrs.addr4->sin_addr) == 1) {
-		/* if a literal IPv4 address is provided as the host, use IPv4 */
-		af = NET_AF_INET;
-		len = sizeof(struct net_sockaddr_in);
-
-		addr_ptrs.addr4->sin_family = NET_AF_INET;
-		addr_ptrs.addr4->sin_port = net_htons(*service->port);
-	} else if (IS_ENABLED(CONFIG_NET_IPV6)) {
-		/* prefer IPv6 if both IPv6 and IPv4 are supported */
-		af = NET_AF_INET6;
-		len = sizeof(struct net_sockaddr_in6);
-
-		addr_ptrs.addr6->sin6_family = NET_AF_INET6;
-		addr_ptrs.addr6->sin6_port = net_htons(*service->port);
-	} else if (IS_ENABLED(CONFIG_NET_IPV4)) {
-		af = NET_AF_INET;
-		len = sizeof(struct net_sockaddr_in);
-
-		addr_ptrs.addr4->sin_family = NET_AF_INET;
-		addr_ptrs.addr4->sin_port = net_htons(*service->port);
-	} else {
-		ret = -ENOTSUP;
-		goto end;
-	}
-
-#if defined(CONFIG_NET_SOCKETS_ENABLE_DTLS)
-	if (service->sec_tag_list != NULL) {
-		proto = NET_IPPROTO_DTLS_1_2;
-	}
-#endif
-
-	service->data->secure = coap_service_is_secure(service);
-
-	service->data->sock_fd = zsock_socket(af, NET_SOCK_DGRAM, proto);
-	if (service->data->sock_fd < 0) {
+	listener->sock_fd = zsock_socket(listener->cfg.addr.ss_family, NET_SOCK_DGRAM, proto);
+	if (listener->sock_fd < 0) {
 		ret = -errno;
 		goto end;
 	}
 
 #if defined(CONFIG_NET_SOCKETS_ENABLE_DTLS)
-	if (service->sec_tag_list != NULL) {
+	if (listener->cfg.sec_tag_list != NULL) {
 		int role = ZSOCK_TLS_DTLS_ROLE_SERVER;
 
-		ret = zsock_setsockopt(service->data->sock_fd, ZSOCK_SOL_TLS,
-				       ZSOCK_TLS_SEC_TAG_LIST, service->sec_tag_list,
-				       service->sec_tag_list_size);
+		ret = zsock_setsockopt(listener->sock_fd, ZSOCK_SOL_TLS,
+				       ZSOCK_TLS_SEC_TAG_LIST, listener->cfg.sec_tag_list,
+				       listener->cfg.sec_tag_list_size);
 		if (ret < 0) {
 			ret = -errno;
 			goto close;
 		}
 
-		ret = zsock_setsockopt(service->data->sock_fd, ZSOCK_SOL_TLS, ZSOCK_TLS_DTLS_ROLE,
+		ret = zsock_setsockopt(listener->sock_fd, ZSOCK_SOL_TLS, ZSOCK_TLS_DTLS_ROLE,
 				       &role, sizeof(role));
 		if (ret < 0) {
 			ret = -errno;
@@ -1075,13 +1071,29 @@ int coap_service_start(const struct coap_service *service)
 	}
 #endif
 
-	ret = zsock_fcntl(service->data->sock_fd, ZVFS_F_SETFL, ZVFS_O_NONBLOCK);
+	ret = zsock_fcntl(listener->sock_fd, ZVFS_F_SETFL, ZVFS_O_NONBLOCK);
 	if (ret < 0) {
 		ret = -errno;
 		goto close;
 	}
 
-	ret = zsock_bind(service->data->sock_fd, addr_ptrs.addr, len);
+#if defined(CONFIG_NET_INTERFACE_NAME)
+	if (listener->cfg.ifindex >= 0) {
+		struct net_if *iface = net_if_get_by_index(listener->cfg.ifindex);
+		const char *if_name = net_if_get_config(iface)->name;
+		zsock_setsockopt(listener->sock_fd, ZSOCK_SOL_SOCKET, ZSOCK_SO_BINDTODEVICE, if_name, strlen(if_name));
+	}
+#endif // defined(CONFIG_NET_INTERFACE_NAME)
+
+	if (listener->cfg.setup != NULL) {
+		ret = listener->cfg.setup(listener->sock_fd, listener->cfg.user_data);
+		if (ret < 0) {
+			goto close;
+		}
+	}
+
+	ret = zsock_bind(listener->sock_fd, (const struct net_sockaddr *)&listener->cfg.addr,
+			 listener->cfg.addr_len);
 	if (ret < 0) {
 		ret = -errno;
 		goto close;
@@ -1091,48 +1103,153 @@ int coap_service_start(const struct coap_service *service)
 	 * Not every offloaded socket can do this. If it can't, coap_server_process()
 	 * uses zsock_recvfrom() instead of zsock_recvmsg().
 	 */
-	if (af == NET_AF_INET6) {
+	switch (listener->cfg.addr.ss_family) {
+	case NET_AF_INET6: {
 		int on = 1;
 
-		pktinfo_ret = zsock_setsockopt(service->data->sock_fd, NET_IPPROTO_IPV6,
+		pktinfo_ret = zsock_setsockopt(listener->sock_fd, NET_IPPROTO_IPV6,
 					       ZSOCK_IPV6_RECVPKTINFO, &on, sizeof(on));
-	} else {
+		break;
+	}
+	case NET_AF_INET: {
 		int on = 1;
 
-		pktinfo_ret = zsock_setsockopt(service->data->sock_fd, NET_IPPROTO_IP,
+		pktinfo_ret = zsock_setsockopt(listener->sock_fd, NET_IPPROTO_IP,
 					       ZSOCK_IP_PKTINFO, &on, sizeof(on));
+		break;
 	}
-	service->data->pktinfo_supported = (pktinfo_ret == 0);
+	default:
+		pktinfo_ret = 1;
+	}
+	listener->pktinfo_supported = (pktinfo_ret == 0);
 
-	if (*service->port == 0) {
-		/* ephemeral port - read back the port number */
-		len = sizeof(addr_storage);
-		ret = zsock_getsockname(service->data->sock_fd, addr_ptrs.addr, &len);
+end:
+	k_mutex_unlock(&lock);
+	return ret;
+
+close:
+	(void)zsock_close(listener->sock_fd);
+	listener->sock_fd = -1;
+
+	k_mutex_unlock(&lock);
+
+	return ret;
+}
+
+static int coap_service_set_default_listener(const struct coap_service *service)
+{
+	struct coap_service_listener *cfg = &service->data->listeners[0].cfg;
+	union {
+		struct net_sockaddr *addr;
+		struct net_sockaddr_in *addr4;
+		struct net_sockaddr_in6 *addr6;
+	} addr_ptrs = {
+		.addr = (struct net_sockaddr *)&cfg->addr,
+	};
+
+	/* set the default address (in6addr_any / NET_INADDR_ANY are all 0) */
+	cfg->addr = (struct net_sockaddr_storage){0};
+	if (IS_ENABLED(CONFIG_NET_IPV6) && service->host != NULL &&
+	    zsock_inet_pton(NET_AF_INET6, service->host, &addr_ptrs.addr6->sin6_addr) == 1) {
+		/* if a literal IPv6 address is provided as the host, use IPv6 */
+		cfg->addr_len = sizeof(struct net_sockaddr_in6);
+
+		addr_ptrs.addr6->sin6_family = NET_AF_INET6;
+		addr_ptrs.addr6->sin6_port = net_htons(*service->port);
+	} else if (IS_ENABLED(CONFIG_NET_IPV4) && service->host != NULL &&
+		   zsock_inet_pton(NET_AF_INET, service->host, &addr_ptrs.addr4->sin_addr) == 1) {
+		/* if a literal IPv4 address is provided as the host, use IPv4 */
+		cfg->addr_len = sizeof(struct net_sockaddr_in);
+
+		addr_ptrs.addr4->sin_family = NET_AF_INET;
+		addr_ptrs.addr4->sin_port = net_htons(*service->port);
+	} else if (IS_ENABLED(CONFIG_NET_IPV6)) {
+		/* prefer IPv6 if both IPv6 and IPv4 are supported */
+		cfg->addr_len = sizeof(struct net_sockaddr_in6);
+
+		addr_ptrs.addr6->sin6_family = NET_AF_INET6;
+		addr_ptrs.addr6->sin6_port = net_htons(*service->port);
+	} else if (IS_ENABLED(CONFIG_NET_IPV4)) {
+		cfg->addr_len = sizeof(struct net_sockaddr_in);
+
+		addr_ptrs.addr4->sin_family = NET_AF_INET;
+		addr_ptrs.addr4->sin_port = net_htons(*service->port);
+	} else {
+		return -ENOTSUP;
+	}
+	cfg->proto = NET_IPPROTO_UDP;
+
+#if defined(CONFIG_NET_SOCKETS_ENABLE_DTLS)
+	if (service->sec_tag_list != NULL) {
+		cfg->proto = NET_IPPROTO_DTLS_1_2;
+	}
+#endif
+	return 0;
+
+}
+
+int coap_service_start(const struct coap_service *service)
+{
+	int ret;
+
+	if (!coap_service_in_section(service)) {
+		__ASSERT_NO_MSG(false);
+		return -EINVAL;
+	}
+
+	k_mutex_lock(&lock, K_FOREVER);
+
+	if (service->data->started) {
+		ret = -EALREADY;
+		goto end;
+	}
+
+	if (service->default_listener) {
+		ret = coap_service_set_default_listener(service);
 		if (ret < 0) {
-			goto close;
+			goto end;
+		}
+	}
+
+	COAP_LISTENER_FOREACH(service, listener) {
+		if (listener->cfg.addr_len > 0) {
+			ret = coap_service_bind_listener(service, listener);
+			if (ret < 0) {
+				goto end;
+			}
+		}
+	}
+
+	if (service->default_listener && *service->port == 0) {
+		/* ephemeral port - read back the port number */
+		union {
+			struct net_sockaddr *addr;
+			struct net_sockaddr_in *addr4;
+			struct net_sockaddr_in6 *addr6;
+		} addr_ptrs = {
+			.addr = (struct net_sockaddr *)&service->data->listeners[0].cfg.addr,
+		};
+		net_socklen_t len = sizeof(addr_ptrs);
+		ret = zsock_getsockname(service->data->listeners[0].sock_fd, addr_ptrs.addr, &len);
+		if (ret < 0) {
+			ret = -errno;
+			goto end;
 		}
 
-		if (af == NET_AF_INET6) {
+		if (service->data->listeners[0].cfg.addr.ss_family == NET_AF_INET6) {
 			*service->port = addr_ptrs.addr6->sin6_port;
-		} else {
+		} else if (service->data->listeners[0].cfg.addr.ss_family == NET_AF_INET) {
 			*service->port = addr_ptrs.addr4->sin_port;
 		}
 	}
 
+	service->data->started = true;
 end:
 	k_mutex_unlock(&lock);
 
 	coap_server_update_services();
 
 	coap_service_raise_event(service, NET_EVENT_COAP_SERVICE_STARTED);
-
-	return ret;
-
-close:
-	(void)zsock_close(service->data->sock_fd);
-	service->data->sock_fd = -1;
-
-	k_mutex_unlock(&lock);
 
 	return ret;
 }
@@ -1148,17 +1265,34 @@ int coap_service_stop(const struct coap_service *service)
 
 	k_mutex_lock(&lock, K_FOREVER);
 
-	if ((service->data->sock_fd < 0) || (service->data->close_requested)) {
+	if (!service->data->started) {
 		k_mutex_unlock(&lock);
 		return -EALREADY;
+	}
+
+	COAP_LISTENER_FOREACH(service, listener) {
+		if (listener->close_requested) {
+			k_mutex_unlock(&lock);
+			return -EALREADY;
+		}
 	}
 
 	if (k_current_get() == coap_server_id) {
 		/* Called from the server thread itself (e.g. a resource handler).
 		 * zsock_poll() has already returned,
 		 */
-		ret = zsock_close(service->data->sock_fd);
-		service->data->sock_fd = -1;
+		ret = 0;
+		int close_ret;
+		COAP_LISTENER_FOREACH(service, listener) {
+			if (listener->sock_fd < 0) {
+				continue;
+			}
+			close_ret = zsock_close(listener->sock_fd);
+			if (close_ret < 0) {
+				ret = close_ret;
+			}
+			listener->sock_fd = -1;
+		}
 		k_mutex_unlock(&lock);
 
 		coap_service_raise_event(service, NET_EVENT_COAP_SERVICE_STOPPED);
@@ -1174,18 +1308,112 @@ int coap_service_stop(const struct coap_service *service)
 	 * "socket released on return" contract callers (e.g. stop-then-rebind)
 	 * rely on.
 	 */
-	service->data->close_requested = true;
+	COAP_LISTENER_FOREACH(service, listener) {
+		if (listener->sock_fd < 0) {
+			continue;
+		}
+		listener->close_requested = true;
+	}
 	coap_server_update_services();
 
-	while (service->data->close_requested) {
+	bool close_requested = true;
+	while (close_requested) {
+		close_requested = false;
+		COAP_LISTENER_FOREACH(service, listener) {
+			close_requested |= listener->close_requested;
+		}
 		k_condvar_wait(&close_done, &lock, K_FOREVER);
 	}
 
+	service->data->started = false;
 	k_mutex_unlock(&lock);
 
 	coap_service_raise_event(service, NET_EVENT_COAP_SERVICE_STOPPED);
 
 	return 0;
+}
+
+int coap_service_add_listener(const struct coap_service *service,
+                              const struct coap_service_listener *cfg)
+{
+	int ret = 0;
+
+	if (!coap_service_in_section(service) || !cfg) {
+		__ASSERT_NO_MSG(false);
+		return -EINVAL;
+	}
+	if (cfg->addr_len == 0) {
+		__ASSERT(false, "zero addr length listener");
+		return -EINVAL;
+	}
+
+	k_mutex_lock(&lock, K_FOREVER);
+
+	struct coap_service_listener_data *listener = NULL;
+	COAP_LISTENER_FOREACH(service, l) {
+		if (l->cfg.addr_len == 0) {
+			listener = l;
+			break;
+		}
+	}
+	if (listener == NULL) {
+		ret = -ENOBUFS;
+		goto unlock;
+	}
+
+	listener->cfg = *cfg;
+
+	if (service->data->started) {
+		ret = coap_service_bind_listener(service, listener);
+		coap_server_update_services();
+	}
+
+	if (ret == 0) {
+		ret = listener - service->data->listeners;
+	}
+
+unlock:
+	k_mutex_unlock(&lock);
+	return ret;
+}
+
+int coap_service_remove_listener(const struct coap_service *service, int id)
+{
+	if (!coap_service_in_section(service)) {
+		__ASSERT_NO_MSG(false);
+		return -EINVAL;
+	}
+	if (id >= service->num_listeners) {
+		__ASSERT(false, "invalid listener");
+		return -EINVAL;
+	}
+	int ret = 0;
+	struct coap_service_listener_data *listener = &service->data->listeners[id];
+
+	k_mutex_lock(&lock, K_FOREVER);
+	if (listener->close_requested || listener->sock_fd < 0) {
+		ret = -EALREADY;
+		goto unlock;
+	}
+
+	if (k_current_get() == coap_server_id) {
+		ret = zsock_close(listener->sock_fd);
+		if (ret < 0) {
+			goto unlock;
+		}
+		listener->sock_fd = -1;
+	}
+
+	listener->close_requested = true;
+	coap_server_update_services();
+
+	while (listener->close_requested) {
+		k_condvar_wait(&close_done, &lock, K_FOREVER);
+	}
+
+unlock:
+	k_mutex_unlock(&lock);
+	return ret;
 }
 
 int coap_service_is_running(const struct coap_service *service)
@@ -1199,7 +1427,7 @@ int coap_service_is_running(const struct coap_service *service)
 
 	k_mutex_lock(&lock, K_FOREVER);
 
-	ret = (service->data->sock_fd < 0) ? 0 : 1;
+	ret = (service->data->listeners[0].sock_fd < 0) ? 0 : 1;
 
 	k_mutex_unlock(&lock);
 
@@ -1207,6 +1435,7 @@ int coap_service_is_running(const struct coap_service *service)
 }
 
 static int coap_service_send_internal(const struct coap_service *service,
+				      const struct coap_service_listener_data *listener,
 				      const struct coap_packet *cpkt,
 				      const struct net_sockaddr *addr, net_socklen_t addr_len,
 				      const struct coap_transmission_parameters *params,
@@ -1236,7 +1465,7 @@ static int coap_service_send_internal(const struct coap_service *service,
 
 	(void)k_mutex_lock(&lock, K_FOREVER);
 
-	if (service->data->sock_fd < 0) {
+	if (listener->sock_fd < 0) {
 		(void)k_mutex_unlock(&lock);
 		return -EBADF;
 	}
@@ -1378,13 +1607,13 @@ send:
 	local_addr = service->data->current_local_addr;
 	local_ifindex = service->data->current_local_ifindex;
 
-	if (service->data->secure) {
+	if (listener->secure) {
 		local_addr.ss_family = NET_AF_UNSPEC;
 	}
 
 	(void)k_mutex_unlock(&lock);
 
-	ret = coap_server_sendto(service->data->sock_fd, &local_addr, local_ifindex, send_data,
+	ret = coap_server_sendto(listener->sock_fd, &local_addr, local_ifindex, send_data,
 				 send_len, addr, addr_len);
 #if defined(CONFIG_COAP_OSCORE)
 	if (oscore_buf != NULL) {
@@ -1423,7 +1652,25 @@ int coap_service_send(const struct coap_service *service, const struct coap_pack
 		.ctx = NULL,
 #endif /* CONFIG_COAP_OSCORE */
 	};
-	return coap_service_send_internal(service, cpkt, addr, addr_len, params, &oscore_params);
+	struct coap_service_listener_data *listener = NULL;
+
+	/* Find corresponding listener */
+	if (k_current_get() == coap_server_id) {
+		listener = service->data->current_listener;
+	} else {
+		COAP_LISTENER_FOREACH(service, it) {
+			if (addr->sa_family == it->cfg.addr.ss_family) {
+				listener = it;
+				break;
+			}
+		}
+	}
+	if (listener == NULL) {
+		return EINVAL;
+	}
+
+	return coap_service_send_internal(service, listener, cpkt, addr,
+			                  addr_len, params, &oscore_params);
 }
 
 int coap_resource_send(const struct coap_resource *resource, const struct coap_packet *cpkt,
@@ -1509,13 +1756,14 @@ int coap_resource_parse_observe(struct coap_resource *resource, const struct coa
 			ret = -ENOMEM;
 			goto unlock;
 		}
-
 #if defined(CONFIG_COAP_OSCORE)
 		coap_observer_init_oscore(observer, request, addr, request->oscore_ctx);
 #else
 		coap_observer_init(observer, request, addr);
 #endif /* CONFIG_COAP_OSCORE */
 		coap_register_observer(resource, observer);
+		service->data->observer_listeners[ARRAY_INDEX(service->data->observers, observer)] =
+			service->data->current_listener;
 	} else if (ret == 1) {
 		ret = coap_service_remove_observer(service, resource, addr, token, tkl);
 		if (ret < 0) {
@@ -1610,20 +1858,22 @@ static void coap_server_thread(void *p1, void *p2, void *p3)
 	while (true) {
 		sock_nfds = 0;
 		COAP_SERVICE_FOREACH(svc) {
-			if (svc->data->sock_fd < 0) {
-				continue;
-			}
-			if (sock_nfds >= MAX_POLL_FD) {
-				LOG_ERR("Maximum active CoAP services reached (%d), "
-					"increase CONFIG_ZVFS_POLL_MAX to support more.",
-					MAX_POLL_FD);
-				break;
-			}
+			COAP_LISTENER_FOREACH(svc, listener) {
+				if (listener->sock_fd < 0) {
+					continue;
+				}
+				if (sock_nfds >= MAX_POLL_FD) {
+					LOG_ERR("Maximum active CoAP services reached (%d), "
+						"increase CONFIG_ZVFS_POLL_MAX to support more.",
+						MAX_POLL_FD);
+					break;
+				}
 
-			sock_fds[sock_nfds].fd = svc->data->sock_fd;
-			sock_fds[sock_nfds].events = ZSOCK_POLLIN;
-			sock_fds[sock_nfds].revents = 0;
-			sock_nfds++;
+				sock_fds[sock_nfds].fd = listener->sock_fd;
+				sock_fds[sock_nfds].events = ZSOCK_POLLIN;
+				sock_fds[sock_nfds].revents = 0;
+				sock_nfds++;
+			}
 		}
 
 		/* Add event FD to allow wake up */
@@ -1648,18 +1898,21 @@ static void coap_server_thread(void *p1, void *p2, void *p3)
 		 */
 		k_mutex_lock(&lock, K_FOREVER);
 		COAP_SERVICE_FOREACH(svc) {
-			if (svc->data->close_requested && svc->data->sock_fd >= 0) {
-				/* invalidate the fd in the poll set */
-				for (int i = 0; i < sock_nfds; ++i) {
-					if (sock_fds[i].fd == svc->data->sock_fd) {
-						sock_fds[i].fd = -1;
-						break;
+			COAP_LISTENER_FOREACH(svc, listener) {
+				if (listener->close_requested && listener->sock_fd >= 0) {
+					/* invalidate the fd in the poll set */
+					for (int i = 0; i < sock_nfds; ++i) {
+						if (sock_fds[i].fd == listener->sock_fd) {
+							sock_fds[i].fd = -1;
+							break;
+						}
 					}
-				}
+					coap_service_cleanup_listener(svc, listener);
 
-				(void)zsock_close(svc->data->sock_fd);
-				svc->data->sock_fd = -1;
-				svc->data->close_requested = false;
+					(void)zsock_close(listener->sock_fd);
+					listener->sock_fd = -1;
+					listener->close_requested = false;
+				}
 			}
 		}
 		k_mutex_unlock(&lock);
@@ -1703,3 +1956,18 @@ static void coap_server_thread(void *p1, void *p2, void *p3)
 K_KERNEL_THREAD_DEFINE(coap_server_id, CONFIG_COAP_SERVER_STACK_SIZE,
 		       coap_server_thread, NULL, NULL, NULL,
 		       THREAD_PRIORITY, 0, 0);
+
+static int coap_service_init(void)
+{
+	COAP_SERVICE_FOREACH(svc) {
+		COAP_LISTENER_FOREACH(svc, listener) {
+			*listener = (struct coap_service_listener_data) {
+				.sock_fd = -1,
+				.cfg = COAP_SERVICE_LISTENER_INIT,
+			};
+		}
+	}
+	return 0;
+}
+
+SYS_INIT_NAMED(coap_service_init, coap_service_init, POST_KERNEL, 0);

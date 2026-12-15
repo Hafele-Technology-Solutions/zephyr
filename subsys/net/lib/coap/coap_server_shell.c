@@ -25,7 +25,7 @@ static int cmd_list(const struct shell *sh, size_t argc, char **argv)
 			    "[%2d] %-16s %-16s %s:%d",
 			    ++count,
 			    service->name,
-			    service->data->sock_fd < 0 ? "INACTIVE" : "ACTIVE",
+			    service->data->started ? "INACTIVE" : "ACTIVE",
 			    service->host != NULL ? service->host : "",
 			    *service->port);
 	}

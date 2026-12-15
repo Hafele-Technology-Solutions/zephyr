@@ -45,11 +45,38 @@ extern "C" {
 
 /** @} */
 
+#define COAP_SERVICE_LISTENER_INIT (struct coap_service_listener) { \
+	.ifindex = -1, \
+}
+
+struct coap_service_listener {
+	struct net_sockaddr_storage addr;  /* family, address, port; any address allowed */
+	net_socklen_t addr_len;
+	int proto;                         /* 0: family default (UDP for IP) */
+	int ifindex;                       /* > 0: bind to this interface, required CONFIG_NET_INTERFACE_NAME*/
+	const sec_tag_t *sec_tag_list;     /* DTLS, IP only */
+	size_t sec_tag_list_size;
+	int (*setup)(int sock, void *user_data);  /* optional socket options before bind() */
+	void *user_data;
+};
+
 /** @cond INTERNAL_HIDDEN */
 
-struct coap_service_data {
+struct coap_service_listener_data {
 	int sock_fd;
+	/* Cached when binding listener so the hot receive path doesn't recompute it. */
+	bool secure;
+	/* Set when the socket agreed to turn on PKTINFO. Some offloaded
+	 * sockets support recvfrom() but not recvmsg().
+	 */
+	bool pktinfo_supported;
 	bool close_requested;
+	struct coap_service_listener cfg;
+};
+
+struct coap_service_data {
+	bool started;
+	struct coap_service_listener_data *listeners;
 	struct coap_observer observers[CONFIG_COAP_SERVICE_OBSERVERS];
 	struct coap_pending pending[CONFIG_COAP_SERVICE_PENDING_MESSAGES];
 #if defined(CONFIG_COAP_OSCORE) || defined(__DOXYGEN__)
@@ -67,12 +94,9 @@ struct coap_service_data {
 	/* Interface the request came in on, sent back with the local address; 0 if unknown. */
 	int current_local_ifindex;
 	int pending_local_ifindex[CONFIG_COAP_SERVICE_PENDING_MESSAGES];
-	/* Cached at coap_service_start() so the hot receive path doesn't recompute it. */
-	bool secure;
-	/* Set when the socket agreed to turn on PKTINFO. Some offloaded
-	 * sockets support recvfrom() but not recvmsg().
-	 */
-	bool pktinfo_supported;
+	struct coap_service_listener_data *current_listener;
+	struct coap_service_listener_data *pending_listeners[CONFIG_COAP_SERVICE_PENDING_MESSAGES];
+	struct coap_service_listener_data *observer_listeners[CONFIG_COAP_SERVICE_OBSERVERS];
 };
 
 struct coap_service {
@@ -82,6 +106,8 @@ struct coap_service {
 	uint8_t flags;
 	struct coap_resource *res_begin;
 	struct coap_resource *res_end;
+	bool default_listener;
+	uint8_t num_listeners;
 	struct coap_service_data *data;
 #if defined(CONFIG_NET_SOCKETS_ENABLE_DTLS)
 	const sec_tag_t *sec_tag_list;
@@ -121,10 +147,13 @@ struct coap_service {
 #endif
 
 /* clang-format off */
-#define __z_coap_service_define(_name, _host, _port, _flags, _res_begin, _res_end, _sec_tag_list,  \
-				_sec_tag_list_size, _oscore_required, _oscore_cache)               \
+#define __z_coap_service_define(_name, _host, _port, _num_listeners, _default_listener, _flags,    \
+				_res_begin, _res_end, _sec_tag_list, _sec_tag_list_size,           \
+				_oscore_required, _oscore_cache)                                   \
+	static struct coap_service_listener_data						   \
+		_CONCAT(coap_listeners_, _name)[_num_listeners] = {0};				   \
 	static struct coap_service_data _CONCAT(coap_service_data_, _name) = {                     \
-		.sock_fd = -1,                                                                     \
+		.listeners = _CONCAT(coap_listeners_, _name),                                      \
 		__z_coap_service_oscore_data(_oscore_cache)                                        \
 	};                                                                                         \
 	const STRUCT_SECTION_ITERABLE(coap_service, _name) = {                                     \
@@ -135,6 +164,8 @@ struct coap_service {
 		.res_begin = (_res_begin),                                                         \
 		.res_end = (_res_end),                                                             \
 		.data = &_CONCAT(coap_service_data_, _name),                                       \
+		.default_listener = _default_listener,						   \
+		.num_listeners = _num_listeners,                                                   \
 		__z_coap_service_secure(_sec_tag_list, _sec_tag_list_size)                         \
 		__z_coap_service_oscore(_oscore_required)                                          \
 	}
@@ -195,6 +226,32 @@ struct coap_service {
  * ephemeral port numbers, the memory pointed to by @p _port must be writeable.
  *
  * @param _name Name of the service.
+ * @param _num_listeners
+ * @param _flags Configuration flags @see @ref COAP_SERVICE_FLAGS.
+ */
+#define COAP_SERVICE_DEFINE_LISTENERS(_name, _num_listeners, _flags)                 \
+	uint16_t _CONCAT(_coap_dummy_port, _name) = 0;						   \
+	extern struct coap_resource _CONCAT(_CONCAT(_coap_resource_, _name), _list_start)[];       \
+	extern struct coap_resource _CONCAT(_CONCAT(_coap_resource_, _name), _list_end)[];         \
+	__z_coap_service_define(_name, NULL, &_CONCAT(_coap_dummy_port, _name), _num_listeners,    \
+				false, _flags,                                                     \
+				&_CONCAT(_CONCAT(_coap_resource_, _name), _list_start)[0],         \
+				&_CONCAT(_CONCAT(_coap_resource_, _name), _list_end)[0], NULL, 0,  \
+				false, NULL)
+
+/**
+ * @brief Define a CoAP service with static resources.
+ *
+ * @note The @p _host parameter can be `NULL`. If not, it is used to specify an IP address either in
+ * IPv4 or IPv6 format a fully-qualified hostname or a virtual host, otherwise the any address is
+ * used.
+ *
+ * @note The @p _port parameter must be non-`NULL`. It points to a location that specifies the port
+ * number to use for the service. If the specified port number is zero, then an ephemeral port
+ * number will be used and the actual port number assigned will be written back to memory. For
+ * ephemeral port numbers, the memory pointed to by @p _port must be writeable.
+ *
+ * @param _name Name of the service.
  * @param _host IP address or hostname associated with the service.
  * @param[inout] _port Pointer to port associated with the service.
  * @param _flags Configuration flags @see @ref COAP_SERVICE_FLAGS.
@@ -202,7 +259,7 @@ struct coap_service {
 #define COAP_SERVICE_DEFINE(_name, _host, _port, _flags)                                           \
 	extern struct coap_resource _CONCAT(_CONCAT(_coap_resource_, _name), _list_start)[];       \
 	extern struct coap_resource _CONCAT(_CONCAT(_coap_resource_, _name), _list_end)[];         \
-	__z_coap_service_define(_name, _host, _port, _flags,                                       \
+	__z_coap_service_define(_name, _host, _port, 1, true, _flags,                              \
 				&_CONCAT(_CONCAT(_coap_resource_, _name), _list_start)[0],         \
 				&_CONCAT(_CONCAT(_coap_resource_, _name), _list_end)[0], NULL, 0,  \
 				false, NULL)
@@ -233,7 +290,7 @@ struct coap_service {
 		     "DTLS is required for CoAP secure (CONFIG_NET_SOCKETS_ENABLE_DTLS)");         \
 	extern struct coap_resource _CONCAT(_CONCAT(_coap_resource_, _name), _list_start)[];       \
 	extern struct coap_resource _CONCAT(_CONCAT(_coap_resource_, _name), _list_end)[];         \
-	__z_coap_service_define(_name, _host, _port, _flags,                                       \
+	__z_coap_service_define(_name, _host, _port, 1, true,  _flags,                             \
 				&_CONCAT(_CONCAT(_coap_resource_, _name), _list_start)[0],         \
 				&_CONCAT(_CONCAT(_coap_resource_, _name), _list_end)[0],           \
 				_sec_tag_list, _sec_tag_list_size, false, NULL)
@@ -255,11 +312,11 @@ struct coap_service {
  * @param _oscore_required If true, requests without OSCORE are rejected with
  *        4.01 Unauthorized.
  */
-#define COAP_SERVICE_DEFINE_OSCORE(_name, _host, _port, _flags, _oscore_required)                 \
+#define COAP_SERVICE_DEFINE_OSCORE(_name, _host, _port, _flags, _oscore_required)                  \
 	extern struct coap_resource _CONCAT(_CONCAT(_coap_resource_, _name), _list_start)[];       \
 	extern struct coap_resource _CONCAT(_CONCAT(_coap_resource_, _name), _list_end)[];         \
 	__z_coap_oscore_cache_define(_name) __z_coap_service_define(                               \
-		_name, _host, _port, _flags,                                                       \
+		_name, _host, _port, 1, true, _flags,                                              \
 		&_CONCAT(_CONCAT(_coap_resource_, _name), _list_start)[0],                         \
 		&_CONCAT(_CONCAT(_coap_resource_, _name), _list_end)[0], NULL, 0,                  \
 		(_oscore_required), __z_coap_oscore_cache_ptr(_name))
@@ -286,7 +343,7 @@ struct coap_service {
 	extern struct coap_resource _CONCAT(_CONCAT(_coap_resource_, _name), _list_start)[];       \
 	extern struct coap_resource _CONCAT(_CONCAT(_coap_resource_, _name), _list_end)[];         \
 	__z_coap_oscore_cache_define(_name)                                                        \
-		__z_coap_service_define(_name, _host, _port, _flags,                               \
+		__z_coap_service_define(_name, _host, _port, 1, true, _flags,                      \
 					&_CONCAT(_CONCAT(_coap_resource_, _name), _list_start)[0], \
 					&_CONCAT(_CONCAT(_coap_resource_, _name), _list_end)[0],   \
 					_sec_tag_list, _sec_tag_list_size,                         \
@@ -321,6 +378,16 @@ struct coap_service {
  * @param _it Name of iterator (of type @ref coap_service)
  */
 #define COAP_SERVICE_FOREACH(_it) STRUCT_SECTION_FOREACH(coap_service, _it)
+
+/**
+ * @brief Iterate over all listeners in a CoAP service.
+ *
+ * @param _service Name of CoAP service
+ * @param _it Name of iterator (of type @ref coap_listener)
+ */
+#define COAP_LISTENER_FOREACH(_service, _it)						\
+	for (struct coap_service_listener_data *_it = (_service)->data->listeners;		\
+	     (_it) - (_service)->data->listeners < (_service)->num_listeners; ++(_it))
 
 /**
  * @brief Iterate over static CoAP resources associated with a given @p _service.
@@ -369,6 +436,34 @@ int coap_service_start(const struct coap_service *service);
  * @retval -EALREADY in case the service isn't running.
  */
 int coap_service_stop(const struct coap_service *service);
+
+/**
+ * @brief Add a listener to @p service .
+ * If the service has already been started, it will create and bind to the listener socket.
+ * Otherwise it will be created on starting @p service .
+ *
+ * @note This function is suitable for a @p service defined with @ref COAP_SERVICE_DEFINE.
+ *
+ * @param service Pointer to CoAP service.
+ * @param cfg Pointer to listener configuration to be copied.
+ * @retval Positive identifier of the listener in case of success.
+ * @retval -ENOBUF in case all listeners are in use.
+ */
+int coap_service_add_listener(const struct coap_service *service,
+                              const struct coap_service_listener *cfg);
+
+/**
+ * @brief Remove a listener from @p service .
+ * If the service has already been started, it will close the listener socket.
+ *
+ * @note This function is suitable for a @p service defined with @ref COAP_SERVICE_DEFINE.
+ *
+ * @param service Pointer to CoAP service.
+ * @param id Listener identifier returned from coap_service_add_listener.
+ * @retval 0 in case of success or not found.
+ * @retval -errno in case socket close failed.
+ */
+int coap_service_remove_listener(const struct coap_service *service, int id);
 
 /**
  * @brief Query the provided @p service running state.
